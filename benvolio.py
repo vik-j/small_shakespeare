@@ -51,7 +51,7 @@ model = Benvolio(len(chars), 256, 2)
 
 criterion = nn.CrossEntropyLoss()
 optimizer = torch.optim.Adam(model.parameters(), lr = 0.003)
-epochs = 45
+epochs = 30
 hidden_size = 256
 num_layers = 2
 
@@ -78,7 +78,7 @@ for epoch in range(epochs):
     accuracy = correct/total
     end = time.time()
 
-    print(f"Epoch {epoch+1}, Loss: {loss.item():.4f}, Accuracy: {100 * correct / total:.1f}%, Time: {end - start:.1f}s")
+    print(f"Epoch {epoch+1}, Loss: {loss.item():.6f}, Accuracy: {100 * correct / total:.2f}%, Time: {end - start:.1f}s")
 
 
 model.eval()
