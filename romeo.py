@@ -4,6 +4,7 @@ from torch.utils.data import Dataset, DataLoader
 import torch.nn as nn
 import time
 import math
+import tiktoken
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
@@ -40,8 +41,8 @@ split = int(len(encoded) * 0.9)
 train_encoded = encoded[:split]
 val_encoded = encoded[split:]
 
-train_dataset = CharDataset(train_encoded, seq_length=100)
-val_dataset = CharDataset(val_encoded, seq_length=100)
+train_dataset = CharDataset(train_encoded, seq_length=256)
+val_dataset = CharDataset(val_encoded, seq_length=256)
 
 train_loader = DataLoader(train_dataset, batch_size=64, shuffle=True)
 val_loader = DataLoader(val_dataset, batch_size=64, shuffle=False)
@@ -101,12 +102,12 @@ class Romeo(nn.Module):
         return x
     
 vocab_size  = len(chars)        # same Shakespeare dataset
-d_model     = 192       # embedding dimension
+d_model     = 256       # embedding dimension
 n_heads     = 8         # attention heads (d_model / n_heads = 32 per head)
-n_layers    = 4         # transformer blocks stacked
-d_ff        = 768       # FFN inner dimension (4 × d_model)
+n_layers    = 6         # transformer blocks stacked
+d_ff        = 1024       # FFN inner dimension (4 × d_model)
 dropout     = 0.3
-seq_len     = 100       # context window
+seq_len     = 256       # context window
 batch_size  = 64
 lr          = 3e-4      # Adam
 epochs      = 300
@@ -114,6 +115,7 @@ epochs      = 300
 model = Romeo(vocab_size, d_model, n_heads, n_layers, d_ff, dropout, seq_len).to(device)
 criterion = nn.CrossEntropyLoss()
 optimizer = torch.optim.Adam(model.parameters(), lr = lr)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
 model.train()
 best_val_loss = float('inf')
@@ -146,6 +148,7 @@ for epoch in range(epochs):
 
         train_loss += loss.item()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
     train_loss /= len(train_loader)
 
@@ -179,7 +182,7 @@ for epoch in range(epochs):
         val_acc = correct / total
         val_loss/=len(val_loader)
         
-    if (epoch + 1) % 5 == 0:
+    if (epoch + 1) % 25 == 0:
         torch.save({
             'epoch': epoch,
             'model_state_dict': model.state_dict(),
@@ -189,13 +192,15 @@ for epoch in range(epochs):
 
     print(f"Epoch {epoch+1}, Training Loss: {train_loss:.6f}, Validation Loss: {val_loss:.6f}, Training Accuracy: {100 * train_acc:.2f}%, Validation Accuracy: {100 * val_acc:.2f}%, Time: {end - start:.1f}s")
     
+    scheduler.step()
     if val_loss < best_val_loss:
         best_val_loss = val_loss
         torch.save(model.state_dict(), './versions/romeo_best.pt')
 
-torch.save(model.state_dict(), './versions/romeo.pt')
+torch.save(model.state_dict(), 'romeo.pt')
 
 model.eval()
+
 
 def generate(model, seed, length, temp=0.7):
     model.eval()
