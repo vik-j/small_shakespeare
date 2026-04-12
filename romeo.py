@@ -11,14 +11,14 @@ print(device)
 print(torch.cuda.get_device_name(0))
 
 def load_data(filepath):
-    with open(filepath, 'r') as f:
+    with open(filepath, 'r', encoding='utf-8') as f:
         text = f.read()
     chars = sorted(set(text)) 
     char_to_idx = {char: idx for idx, char in enumerate(chars)}
     idx_to_char = {idx: char for idx, char in enumerate(chars)}
     encoded = [char_to_idx[c] for c in text]
     return text, chars, char_to_idx, idx_to_char, encoded
-text, chars, char_to_idx, idx_to_char, encoded = load_data("tinyshakespeare.txt")
+text, chars, char_to_idx, idx_to_char, encoded = load_data("shakespeare_complete.txt")
 
 class CharDataset(Dataset): 
     def __init__(self, encoded, seq_length):
@@ -100,22 +100,24 @@ class Romeo(nn.Module):
         x = self.linear(x)
         return x
     
-vocab_size  = 65        # same Shakespeare dataset
-d_model     = 128       # embedding dimension
-n_heads     = 4         # attention heads (d_model / n_heads = 32 per head)
-n_layers    = 3         # transformer blocks stacked
-d_ff        = 512       # FFN inner dimension (4 × d_model)
-dropout     = 0.1
+vocab_size  = len(chars)        # same Shakespeare dataset
+d_model     = 192       # embedding dimension
+n_heads     = 8         # attention heads (d_model / n_heads = 32 per head)
+n_layers    = 4         # transformer blocks stacked
+d_ff        = 768       # FFN inner dimension (4 × d_model)
+dropout     = 0.3
 seq_len     = 100       # context window
 batch_size  = 64
 lr          = 3e-4      # Adam
-epochs      = 50
+epochs      = 300
 
 model = Romeo(vocab_size, d_model, n_heads, n_layers, d_ff, dropout, seq_len).to(device)
 criterion = nn.CrossEntropyLoss()
 optimizer = torch.optim.Adam(model.parameters(), lr = lr)
 
 model.train()
+best_val_loss = float('inf')
+
 for epoch in range(epochs):
     correct = 0
     total = 0
@@ -183,13 +185,18 @@ for epoch in range(epochs):
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'train_loss': train_loss,
-        }, f'romeo_epoch{epoch+1}.pt')
+        }, f'./versions/romeo_epoch{epoch+1}.pt')
 
     print(f"Epoch {epoch+1}, Training Loss: {train_loss:.6f}, Validation Loss: {val_loss:.6f}, Training Accuracy: {100 * train_acc:.2f}%, Validation Accuracy: {100 * val_acc:.2f}%, Time: {end - start:.1f}s")
+    
+    if val_loss < best_val_loss:
+        best_val_loss = val_loss
+        torch.save(model.state_dict(), './versions/romeo_best.pt')
 
-torch.save(model.state_dict(), 'romeo.pt')
+torch.save(model.state_dict(), './versions/romeo.pt')
 
 model.eval()
+
 def generate(model, seed, length, temp=0.7):
     model.eval()
     with torch.no_grad():
