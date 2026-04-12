@@ -91,7 +91,7 @@ def generate(model, seed, length, temp = 0.7):
         c0 = torch.zeros(num_layers, 1, hidden_size)
         logits, (h_n, c_n) = model(x, (h0, c0))
         generated = []
-        for i in range(length):
+        for _ in range(length):
             probs = torch.softmax(logits / temp, dim=2)
             char = torch.multinomial(probs[:, -1, :], num_samples=1)
             generated.append(char.item())
