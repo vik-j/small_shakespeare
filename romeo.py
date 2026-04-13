@@ -1,70 +1,71 @@
-import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
 import torch.nn as nn
 import time
 import math
 import tiktoken
+from datasets import load_dataset
+import os
+import pickle
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
 print(device)
 print(torch.cuda.get_device_name(0))
 
-def load_data(filepath):
-    with open(filepath, 'r', encoding='utf-8') as f:
-        text = f.read()
-    chars = sorted(set(text)) 
-    char_to_idx = {char: idx for idx, char in enumerate(chars)}
-    idx_to_char = {idx: char for idx, char in enumerate(chars)}
-    encoded = [char_to_idx[c] for c in text]
-    return text, chars, char_to_idx, idx_to_char, encoded
-text, chars, char_to_idx, idx_to_char, encoded = load_data("shakespeare_complete.txt")
+def load_data():
+    cache_path = './tinystories_encoded.pkl'
+    enc = tiktoken.get_encoding("gpt2")
+    
+    if os.path.exists(cache_path):
+        print("Loading cached encoded data...")
+        with open(cache_path, 'rb') as f:
+            train_encoded, val_encoded = pickle.load(f)
+        return enc, train_encoded, val_encoded
+    
+    print("Encoding dataset...")
+    ds = load_dataset("roneneldan/TinyStories")
+    train_text = ds['train']['text']
+    val_text = ds['validation']['text']
+    
+    train_encoded = enc.encode_ordinary_batch(train_text)
+    train_encoded = [token for story in train_encoded for token in story]
+    val_encoded = enc.encode_ordinary_batch(val_text)
+    val_encoded = [token for story in val_encoded for token in story]
+    
+    with open(cache_path, 'wb') as f:
+        pickle.dump((train_encoded, val_encoded), f)
+    print("Saved encoded data to cache.")
+    return enc, train_encoded, val_encoded
 
-class CharDataset(Dataset): 
-    def __init__(self, encoded, seq_length):
-        super().__init__()
-        self.encoded = encoded
-        self.seq_length = seq_length
-        self.amt = (len(encoded) - 1) // seq_length
+enc, train_encoded, val_encoded = load_data()
 
-    def __len__(self):
-        return self.amt
-    def __getitem__(self, index): 
-        start = self.seq_length * index
-        context = [self.encoded[i + start] for i in range(self.seq_length)]
-        target = [self.encoded[i + start + 1] for i in range(self.seq_length)]
+print("Moving data to GPU...")
+train_size = len(train_encoded) // 20
+val_size = len(val_encoded) // 5
+train_tensor = torch.tensor(train_encoded[:train_size], dtype=torch.long).to(device)
+val_tensor = torch.tensor(val_encoded[:val_size], dtype=torch.long).to(device)
+print(f"Train tokens: {len(train_tensor):,}  Val tokens: {len(val_tensor):,}")
+print("Data on GPU")
 
-        return torch.tensor(context, dtype=torch.long), torch.tensor(target, dtype=torch.long)
-
-split = int(len(encoded) * 0.9)
-train_encoded = encoded[:split]
-val_encoded = encoded[split:]
-
-train_dataset = CharDataset(train_encoded, seq_length=256)
-val_dataset = CharDataset(val_encoded, seq_length=256)
-
-train_loader = DataLoader(train_dataset, batch_size=64, shuffle=True)
-val_loader = DataLoader(val_dataset, batch_size=64, shuffle=False)
+def get_batch(tensor, batch_size, seq_len):
+    ix = torch.randint(len(tensor) - seq_len, (batch_size,), device=device)
+    x = tensor[ix.unsqueeze(1) + torch.arange(seq_len, device=device)]
+    y = tensor[ix.unsqueeze(1) + torch.arange(1, seq_len + 1, device=device)]
+    return x, y
 
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_seq_length, dropout):
         super().__init__()
-        self.d_model = d_model
-        self.max_seq_length = max_seq_length
-        self.dropout = dropout
-
         i = torch.arange(0, d_model, 2)
-        term = torch.exp(-i*math.log(10000)/ d_model)
+        term = torch.exp(-i * math.log(10000) / d_model)
         positions = torch.arange(0, max_seq_length).unsqueeze(1)
         pe = torch.zeros(max_seq_length, d_model)
         pe[:, 0::2] = torch.sin(positions * term)
         pe[:, 1::2] = torch.cos(positions * term)
         self.register_buffer('pe', pe)
-        self.drop = nn.Dropout(self.dropout)
-    
+        self.drop = nn.Dropout(dropout)
+
     def forward(self, x):
-        x = x + self.pe[:x.size(1),:]
+        x = x + self.pe[:x.size(1), :]
         return self.drop(x)
 
 class TransformerBlock(nn.Module):
@@ -80,8 +81,9 @@ class TransformerBlock(nn.Module):
             nn.Linear(dff, d_model)
         )
         self.dropout = nn.Dropout(dropout)
+
     def forward(self, x, mask):
-        out, _ = self.att(self.norm1(x), self.norm1(x), self.norm1(x), attn_mask = mask)
+        out, _ = self.att(self.norm1(x), self.norm1(x), self.norm1(x), attn_mask=mask)
         x = x + self.dropout(out)
         x = x + self.FFN(self.norm2(x))
         return x
@@ -93,132 +95,115 @@ class Romeo(nn.Module):
         self.pos_encoder = PositionalEncoding(d_model, max_seq_length, dropout)
         self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, dff, dropout) for _ in range(n_layers)])
         self.linear = nn.Linear(d_model, vocab_size)
+
     def forward(self, x, mask):
         x = self.embed(x)
         x = self.pos_encoder(x)
         for block in self.blocks:
             x = block(x, mask)
-        x = self.linear(x)
-        return x
-    
-vocab_size  = len(chars)        # same Shakespeare dataset
-d_model     = 256       # embedding dimension
-n_heads     = 8         # attention heads (d_model / n_heads = 32 per head)
-n_layers    = 6         # transformer blocks stacked
-d_ff        = 1024       # FFN inner dimension (4 × d_model)
-dropout     = 0.3
-seq_len     = 256       # context window
+        return self.linear(x)
+
+vocab_size  = enc.n_vocab
+d_model  = 128
+n_heads  = 4
+n_layers = 4
+d_ff     = 512
+seq_len  = 128
+n_train_batches = 5000
+n_val_batches   = 500
+epochs   = 50
 batch_size  = 64
-lr          = 3e-4      # Adam
-epochs      = 300
+lr          = 3e-4
+dropout = 0.1
+
 
 model = Romeo(vocab_size, d_model, n_heads, n_layers, d_ff, dropout, seq_len).to(device)
+print("Model on GPU")
 criterion = nn.CrossEntropyLoss()
-optimizer = torch.optim.Adam(model.parameters(), lr = lr)
+optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+mask = torch.triu(torch.ones(seq_len, seq_len), diagonal=1).bool()
+mask = mask.float().masked_fill(mask, float('-inf')).to(device)
 
-model.train()
 best_val_loss = float('inf')
 
 for epoch in range(epochs):
+    model.train()
     correct = 0
     total = 0
-    start = time.time()
     train_loss = 0
+    start = time.time()
+    print(f"Starting epoch {epoch+1}")
 
-    model.train()
-
-    for context, target in train_loader:
-        context, target = context.to(device), target.to(device)
+    for i in range(n_train_batches):
+        batch_start = time.time()
+        context, target = get_batch(train_tensor, batch_size, seq_len)
         optimizer.zero_grad()
-        mask = torch.triu(torch.ones(seq_len, seq_len), diagonal=1).bool()
-        mask = mask.float().masked_fill(mask, float('-inf'))
-        mask = mask.to(device)
-
         logits = model(context, mask)
-
         actual_batch = logits.size(0)
         logits = logits.view(actual_batch * seq_len, vocab_size)
         target = target.view(actual_batch * seq_len)
         loss = criterion(logits, target)
-
-        prediction = logits.argmax(dim = 1)
+        prediction = logits.argmax(dim=1)
         correct += (prediction == target).sum().item()
         total += target.numel()
-
         train_loss += loss.item()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
-    train_loss /= len(train_loader)
+        # if i < 3:
+        #     print(f"Batch {i+1} took {time.time()-batch_start:.2f}s")
+        # if i == 3:
+        #     break
 
-
-    accuracy = correct/total
-    train_acc = accuracy
+    train_loss /= n_train_batches
+    train_acc = correct / total
     end = time.time()
 
     model.eval()
     correct = 0
     total = 0
     val_loss = 0
-    with torch.no_grad(): 
-        for context, target in val_loader:
-            context, target = context.to(device), target.to(device)
-            mask = torch.triu(torch.ones(seq_len, seq_len), diagonal=1).bool()
-            mask = mask.float().masked_fill(mask, float('-inf'))
-            mask = mask.to(device)
-
+    with torch.no_grad():
+        for i in range(n_val_batches):
+            context, target = get_batch(val_tensor, batch_size, seq_len)
             logits = model(context, mask)
-
             actual_batch = logits.size(0)
             logits = logits.view(actual_batch * seq_len, vocab_size)
             target = target.view(actual_batch * seq_len)
             loss = criterion(logits, target)
-
             val_loss += loss.item()
-            prediction = logits.argmax(dim = 1)
+            prediction = logits.argmax(dim=1)
             correct += (prediction == target).sum().item()
             total += target.numel()
-        val_acc = correct / total
-        val_loss/=len(val_loader)
-        
-    if (epoch + 1) % 25 == 0:
-        torch.save({
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'train_loss': train_loss,
-        }, f'./versions/romeo_epoch{epoch+1}.pt')
+    val_loss /= n_val_batches
+    val_acc = correct / total
 
-    print(f"Epoch {epoch+1}, Training Loss: {train_loss:.6f}, Validation Loss: {val_loss:.6f}, Training Accuracy: {100 * train_acc:.2f}%, Validation Accuracy: {100 * val_acc:.2f}%, Time: {end - start:.1f}s")
-    
+    print(f"Epoch {epoch+1}, Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}, Train Acc: {100*train_acc:.2f}%, Val Acc: {100*val_acc:.2f}%, Time: {end-start:.1f}s")
+
     scheduler.step()
     if val_loss < best_val_loss:
         best_val_loss = val_loss
         torch.save(model.state_dict(), './versions/romeo_best.pt')
 
 torch.save(model.state_dict(), 'romeo.pt')
-
 model.eval()
-
 
 def generate(model, seed, length, temp=0.7):
     model.eval()
     with torch.no_grad():
-        x = torch.tensor([char_to_idx[c] for c in seed], dtype=torch.long).unsqueeze(0).to(device)
+        x = torch.tensor(enc.encode(seed), dtype=torch.long).unsqueeze(0).to(device)
         generated = []
-
         for _ in range(length):
-            seq = x[:, -seq_len:]  # trim to max context window
-            mask = torch.triu(torch.ones(seq.size(1), seq.size(1)), diagonal=1).bool()
-            mask = mask.float().masked_fill(mask, float('-inf')).to(device)
-
-            logits = model(seq, mask)
+            seq = x[:, -seq_len:]
+            mask_gen = torch.triu(torch.ones(seq.size(1), seq.size(1)), diagonal=1).bool()
+            mask_gen = mask_gen.float().masked_fill(mask_gen, float('-inf')).to(device)
+            logits = model(seq, mask_gen)
             probs = torch.softmax(logits[:, -1, :] / temp, dim=-1)
             char = torch.multinomial(probs, num_samples=1)
             generated.append(char.item())
             x = torch.cat([x, char], dim=1)
+    return enc.decode(generated)
 
-    return ''.join([idx_to_char[c] for c in generated])
-shakespeare = generate(model, "Upon seeing the body of Juliet, Romeo cried ", 4000)
-print(shakespeare)
+output = generate(model, "Once upon a time, a little girl named Lucy", 500)
+print(output)
